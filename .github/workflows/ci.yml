@@ -219,7 +219,7 @@ jobs:
           SOURCE: ${{ job.services.postgres16.id }}
           POSTGRES_PASSWORD: ci-throwaway  # pragma: allowlist secret
           POSTGRES_APP_PASSWORD: ci-app-throwaway  # pragma: allowlist secret
-          SENTINEL_API_KEY: render-only
+          SENTINEL_API_KEY: render-only  # pragma: allowlist secret
           GRAFANA_ADMIN_PASSWORD: render-only  # pragma: allowlist secret
         run: |
           set -euo pipefail
