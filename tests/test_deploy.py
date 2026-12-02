@@ -12,8 +12,10 @@ from __future__ import annotations
 import configparser
 import inspect
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from sentinel.alerting.manager import AlertManager
@@ -94,3 +96,38 @@ def test_the_systemd_env_template_keeps_the_units_paths() -> None:
         "install -m 0600 deploy/systemd/sentinel.env.example /etc/sentinel/sentinel.env" in runbook
     )
     assert "install -m 0600 .env.example /etc/sentinel" not in runbook
+
+
+@pytest.mark.parametrize(("event", "expected"), [("pipeline.stopped", 0), ("pipeline.started", 1)])
+def test_smoke_checks_the_shutdown_event_in_long_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str, expected: int
+) -> None:
+    # Stub the two external services, letting the actual smoke script inspect
+    # a stream longer than a pipe buffer with the event near the beginning.
+    stubs = tmp_path / "smoke-stubs.sh"
+    stubs.write_text(
+        """\
+docker() {
+    case "$1" in
+        run) echo '10001:10001' ;;
+        inspect) echo 0 ;;
+        logs) printf '{"event":"%s"}\\n' "$SMOKE_EVENT"; seq 1 100000 ;;
+    esac
+}
+curl() {
+    case "$*" in
+        *http_code*) echo 401 ;;
+        *metrics*) cat >/dev/null; echo 'sentinel_queue_depth 0' ;;
+    esac
+}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BASH_ENV", str(stubs))
+    monkeypatch.setenv("SMOKE_EVENT", event)
+    script = _DEPLOY.parent / "scripts" / "smoke_test_image.sh"
+    result = subprocess.run(  # noqa: S603 — fixed repository script and arguments
+        [str(script), "test-image"], capture_output=True, text=True, timeout=10, check=False
+    )
+    assert result.returncode == expected, result.stderr
+    assert ("pipeline did not drain" in result.stderr) == (expected != 0)
