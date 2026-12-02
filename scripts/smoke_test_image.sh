@@ -48,9 +48,16 @@ echo "anonymous /metrics -> 401"
 printf 'Authorization: Bearer %s\n' "$SENTINEL_API_KEY" \
     | curl -fsS -H @- "$BASE/metrics" | grep -E '^sentinel_(queue_depth|events_ingested_total) '
 
-docker stop -t 20 "$NAME" >/dev/null
+# Match the shutdown budget in the Compose deployment.
+docker stop -t 45 "$NAME" >/dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
 [[ "$code" == "0" ]] || { echo "unclean exit code $code" >&2; docker logs "$NAME" | tail -20; exit 1; }
-docker logs "$NAME" 2>&1 | grep -q '"pipeline.stopped"' || { echo "pipeline did not drain" >&2; exit 1; }
+# Read to EOF: grep -q can close the pipe early and make docker logs fail
+# under pipefail even when the pipeline.stopped event is present.
+if ! docker logs "$NAME" 2>&1 | grep -F '"pipeline.stopped"' >/dev/null; then
+    echo "pipeline did not drain or its logs could not be read" >&2
+    docker logs "$NAME" 2>&1 | tail -20 >&2
+    exit 1
+fi
 echo "graceful shutdown: exit 0, pipeline drained"
 echo "smoke test passed"
