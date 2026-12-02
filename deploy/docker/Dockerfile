@@ -9,9 +9,9 @@
 # - The server is PID 1 (`exec`), so `docker stop`'s SIGTERM reaches uvicorn and
 #   the pipeline drains its queue and flushes buffered events before exit.
 
-FROM ghcr.io/astral-sh/uv:0.11.32@sha256:df4cae8f3a96d175e2e5f992e597550000edbe78fdc2594d5cd8de1a217f504c AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 
-FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258 AS builder
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
 
 COPY --from=uv /uv /bin/uv
 
@@ -31,7 +31,16 @@ RUN uv sync --frozen --no-dev --no-editable
 
 # ---------------------------------------------------------------------------
 
-FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+
+# The pinned base predates Bookworm's PAM, zstd and zlib security updates.
+# Use a dated, signed archive so rebuilding this digest selects the same fixes.
+RUN --mount=type=tmpfs,target=/etc/apt/sources.list.d \
+    --mount=type=tmpfs,target=/var/lib/apt/lists \
+    echo 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261202T000000Z/ bookworm-security main' > /etc/apt/sources.list.d/security.list \
+ && apt-get -o Acquire::Retries=3 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --only-upgrade --no-install-recommends \
+      libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g
 
 LABEL org.opencontainers.image.title="Sentinel-Linux" \
       org.opencontainers.image.description="Host-based intrusion detection for Linux: collectors, ATT&CK-mapped YAML rules, hardened alerting and API." \
