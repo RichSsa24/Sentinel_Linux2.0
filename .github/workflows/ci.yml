@@ -185,19 +185,15 @@ jobs:
     name: PostgreSQL integration
     runs-on: ubuntu-24.04
     services:
-      postgres:
+      postgres16:
         image: postgres:16.15-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ci-throwaway  # pragma: allowlist secret
-        ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
-      # The tests run as Sentinel's least-privilege role, created below by the
-      # same script Compose runs: migrations and writes must work without a
-      # superuser.
       SENTINEL_TEST_POSTGRES_URL: postgresql+asyncpg://sentinel:ci-app-throwaway@127.0.0.1:5432/sentinel  # pragma: allowlist secret
     steps:
       - name: Checkout
@@ -218,13 +214,31 @@ jobs:
       - name: Sync dependencies (frozen)
         run: uv sync --frozen
 
-      - name: Create Sentinel's role (deploy/postgres/initdb)
+      - name: Restore a PostgreSQL 16 dump and verify it survives a Compose recreate
         env:
-          SERVICE: ${{ job.services.postgres.id }}
+          SOURCE: ${{ job.services.postgres16.id }}
+          POSTGRES_PASSWORD: ci-throwaway  # pragma: allowlist secret
           POSTGRES_APP_PASSWORD: ci-app-throwaway  # pragma: allowlist secret
-        run: >-
-          docker exec -i -e POSTGRES_USER=postgres -e POSTGRES_APP_PASSWORD "$SERVICE"
-          sh < deploy/postgres/initdb/10-sentinel-role.sh
+          SENTINEL_API_KEY: render-only  # pragma: allowlist secret
+          GRAFANA_ADMIN_PASSWORD: render-only  # pragma: allowlist secret
+        run: |
+          set -euo pipefail
+          override="$RUNNER_TEMP/postgres-port.yml"
+          echo 'services: {postgres: {ports: ["127.0.0.1:5432:5432"]}}' > "$override"
+          compose=(docker compose -f deploy/docker-compose.yml -f "$override")
+          "${compose[@]}" up -d --wait --wait-timeout 90 postgres
+
+          docker exec -i -e POSTGRES_USER=postgres -e POSTGRES_APP_PASSWORD "$SOURCE" \
+            sh < deploy/postgres/initdb/10-sentinel-role.sh
+          docker exec "$SOURCE" psql -X -v ON_ERROR_STOP=1 -U sentinel -d sentinel \
+            -c 'CREATE TABLE upgrade_probe AS SELECT 42 AS value'
+          docker exec "$SOURCE" pg_dump -Fc -U postgres -d sentinel | \
+            "${compose[@]}" exec -T postgres pg_restore --exit-on-error --no-owner \
+              --role=sentinel -U postgres -d sentinel
+          "${compose[@]}" up -d --wait --wait-timeout 90 --force-recreate postgres
+          sql=("${compose[@]}" exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U sentinel -d sentinel)
+          test "$("${sql[@]}" -c 'SELECT value FROM upgrade_probe')" = 42
+          "${sql[@]}" -c 'DROP TABLE upgrade_probe'
 
       - name: Pytest — PostgreSQL integration (a skip fails the job)
         run: |

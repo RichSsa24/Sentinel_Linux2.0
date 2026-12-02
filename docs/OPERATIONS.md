@@ -316,7 +316,7 @@ $C start sentinel
 
 ## Upgrade and rollback
 
-**Compose.** `git pull`, then `docker compose -f deploy/docker-compose.yml up -d --build`.
+**Compose.** For an existing PostgreSQL 16 volume, follow the major upgrade below before pulling. For routine updates, `git pull`, then `docker compose -f deploy/docker-compose.yml up -d --build`.
 The service applies pending migrations before it starts serving. **Bare
 metal:** `git pull && uv sync --frozen --no-dev --no-editable`, then
 `systemctl restart sentinel` (the unit migrates before starting).
@@ -330,28 +330,52 @@ migrations so far (0002: `alerts.notified`; 0003: `created_at` indexes; 0004:
 `write_id`, which makes a retried write idempotent) are reversible without
 losing events or alerts.
 
-### Upgrading a Compose deployment from an earlier release
+### Migrating an existing Compose database to PostgreSQL 19
 
-Read [CHANGELOG.md](../CHANGELOG.md) first: several settings are now validated
-strictly. For the database, earlier stacks made Sentinel's role the PostgreSQL
-superuser; a bootstrap superuser cannot be demoted, so move the data to a
-freshly initialised volume:
+A PostgreSQL 16 data directory requires a major-version migration. Version
+19 stores its cluster under `/var/lib/postgresql/19/docker`. Keep the old
+volume for rollback and restore into a separate, empty volume. Schedule
+downtime and stop all writers before taking the dump.
+
+Run these commands in Bash from the repository root, **on the old checkout**.
+For older releases that bootstrapped the superuser as `sentinel`, use that
+role in place of `postgres` for the backup. Keep the dump private.
 
 ```bash
-C="docker compose -f deploy/docker-compose.yml"
-(umask 077; $C exec -T postgres pg_dump -U sentinel -d sentinel --format=custom > pre-upgrade.dump)
-$C down
-docker volume rm sentinel_sentinel-db-data
-git pull                                  # this release
-$EDITOR deploy/.env                       # add POSTGRES_APP_PASSWORD
-$C up -d postgres                         # initialises the volume, creates the sentinel role
-$C exec -T postgres pg_restore -U postgres -d sentinel --no-owner --role=sentinel < pre-upgrade.dump
-$C up -d --build
+set -euo pipefail
+compose=(docker compose -f deploy/docker-compose.yml)
+"${compose[@]}" stop sentinel
+umask 077
+backup=$(mktemp ./sentinel-preupgrade-XXXXXX.dump)
+"${compose[@]}" exec -T postgres pg_dump -U postgres -d sentinel -Fc > "$backup"
+"${compose[@]}" exec -T postgres pg_restore --list < "$backup" > /dev/null
+counts='SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM alerts)'
+before=$("${compose[@]}" exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d sentinel -c "$counts")
+git rev-parse HEAD
+"${compose[@]}" down
 ```
 
-Rehearsed on a database from the previous release: the events survived and
-the service migrated the schema to the current revision as the new,
-non-superuser role. Prometheus 3 reads the 2.x data volume; going back to
+Record the printed commit for rollback. Update the checkout, then set
+`POSTGRES_VOLUME_NAME` in `deploy/.env` to a new, unused volume name.
+Check it against `docker volume ls` first. Keep the original volume and
+its credentials. Older installations also need `POSTGRES_APP_PASSWORD`
+in `deploy/.env` for the new application role. In the same shell, run:
+
+```bash
+"${compose[@]}" up -d --wait postgres
+"${compose[@]}" exec -T postgres pg_restore --exit-on-error --single-transaction \
+  --no-owner --role=sentinel -U postgres -d sentinel < "$backup"
+after=$("${compose[@]}" exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U sentinel -d sentinel -c "$counts")
+test "$before" = "$after"
+"${compose[@]}" up -d --build
+```
+
+If restoration or verification fails, keep writers stopped. For rollback,
+stop the new stack, return to the recorded checkout and original volume
+settings, and start the old stack. After writes resume on 19, reconcile
+those writes before rolling back to 16.
+
+Prometheus 3 reads the 2.x data volume; going back to
 Prometheus 2 needs 2.55 or later. Grafana's data was not persisted before
 this release, so there is nothing to migrate.
 
